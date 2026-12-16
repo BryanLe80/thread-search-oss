@@ -252,31 +252,31 @@ fn unreadable_brain_and_corrupt_summaries_retain_indexed_threads_and_skip_subage
     afx.update();
     assert_eq!(afx.fx.search(&["kept"]).results.len(), 1);
 
-    // Corrupting conversation_summaries.db keeps existing threads and does not index subagents.
+    // Unreadable brain directory retains existing threads while the DB is valid.
+    let brain = afx.agy_root.join("brain");
+    fs::set_permissions(&brain, fs::Permissions::from_mode(0o000)).unwrap();
+    let report = afx.update();
+    fs::set_permissions(&brain, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.scanned, 0);
+    assert_eq!(afx.fx.search(&["kept"]).results.len(), 1);
+
+    // Corrupting conversation_summaries.db keeps existing threads and skips subagents.
     let db_path = afx.agy_root.join("conversation_summaries.db");
     fs::write(&db_path, b"corrupt").unwrap();
     let report = afx.update();
     assert_eq!(report.removed, 0);
     assert_eq!(afx.fx.search(&["kept"]).results.len(), 1);
     assert!(afx.fx.search(&["subagent"]).results.is_empty());
-
-    // Unreadable brain directory also retains existing threads.
-    let brain = afx.agy_root.join("brain");
-    fs::set_permissions(&brain, fs::Permissions::from_mode(0o000)).unwrap();
-    let report = afx.update();
-    fs::set_permissions(&brain, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(report.removed, 0);
-    assert_eq!(afx.fx.search(&["kept"]).results.len(), 1);
 }
 
 #[test]
-fn cli_defaults_to_home_agy_root_outputs_agy_resume_and_honors_disable() {
+fn cli_defaults_to_home_agy_root_outputs_agy_resume_and_honors_override_and_disable() {
     let afx = AgyFx::new();
     let agy_id = "04013efc-7337-4661-8db1-1092d6cd0a22";
     afx.summary(agy_id, "Send Keybind", &workspace_uri(&afx.fx.work), "", 0);
     afx.append_lines(agy_id, &[user_line("remap send keybind", "2026-12-16T02:20:44Z")]);
 
-    // Default $HOME/.gemini/antigravity-cli discovery with THREADS_AGY_ROOT unset.
     let upd = afx.command().env_remove("THREADS_AGY_ROOT").args(["update"]).output().unwrap();
     assert_eq!(upd.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&upd.stderr));
 
@@ -290,6 +290,17 @@ fn cli_defaults_to_home_agy_root_outputs_agy_resume_and_honors_disable() {
     assert_eq!(human_out.status.code(), Some(0));
     let text = String::from_utf8(human_out.stdout).unwrap();
     assert!(text.contains(&format!("agy --resume {agy_id}")), "{text}");
+
+    // Custom non-empty THREADS_AGY_ROOT overrides the default $HOME/.gemini/antigravity-cli path.
+    let alt_root = afx.fx.work.join("custom-agy");
+    let alt_id = "1edfbb95-7f91-44cc-988c-0054ae81991e";
+    let alt_transcript = alt_root.join("brain").join(alt_id).join(".system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(alt_transcript.parent().unwrap()).unwrap();
+    fs::write(&alt_transcript, format!("{}\n", user_line("custom root override hit", "2026-12-16T02:20:44Z"))).unwrap();
+    let custom_upd = afx.command().env("THREADS_AGY_ROOT", &alt_root).args(["rebuild"]).output().unwrap();
+    assert_eq!(custom_upd.status.code(), Some(0));
+    let custom_json: Value = serde_json::from_slice(&afx.cli(&["search", "--json", "override"]).stdout).unwrap();
+    assert_eq!(custom_json["results"][0]["session_id"], alt_id);
 
     // Run from agy_root so a relative "" path would find `./brain` if not disabled.
     let disabled = afx

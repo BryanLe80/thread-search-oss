@@ -98,8 +98,8 @@ fn extract_between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str
 }
 
 /// Loads conversation titles, workspace paths, and parent/child relationships from Antigravity's
-/// local SQLite database. Distinguishes a missing database from an unreadable or locked one so the
-/// caller never fails open and indexes subagents when the database is transiently locked.
+/// local SQLite database. Returns `Summaries::Unreadable` if the database exists but is locked,
+/// corrupt, or unreadable so callers keep existing threads without failing open on subagents.
 pub fn load_summaries(agy_root: &Path) -> Summaries {
     let db_path = agy_root.join("conversation_summaries.db");
     match fs::metadata(&db_path) {
@@ -107,15 +107,39 @@ pub fn load_summaries(agy_root: &Path) -> Summaries {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Summaries::Missing,
         _ => return Summaries::Unreadable,
     }
-    if let Some(map) = open_readonly(&db_path).and_then(|conn| query_summaries(&conn).ok()) {
-        return Summaries::Loaded(map);
-    }
+    let err = match open_readonly(&db_path).and_then(|conn| query_summaries(&conn)) {
+        Ok(map) => return Summaries::Loaded(map),
+        Err(e) => e,
+    };
     // SQLite defers WAL/-shm access until `prepare()`, so a WAL DB in a read-only dir without
-    // `-shm` fails at query time rather than at `open_with_flags`; retry with `immutable=1`.
-    if let Some(map) = open_immutable(&db_path).and_then(|conn| query_summaries(&conn).ok()) {
+    // `-shm` fails at query time; only retry with `immutable=1` for read-only/cantopen errors
+    // when no uncheckpointed `-wal` file is present (never on a busy lock, where `immutable=1`
+    // would bypass locking and miss uncheckpointed subagent rows).
+    if can_retry_immutable(&err, &db_path)
+        && let Ok(map) = open_immutable(&db_path).and_then(|conn| query_summaries(&conn))
+    {
         return Summaries::Loaded(map);
     }
     Summaries::Unreadable
+}
+
+fn can_retry_immutable(err: &rusqlite::Error, db_path: &Path) -> bool {
+    let readonly_shm = matches!(
+        err,
+        rusqlite::Error::SqliteFailure(f, _)
+            if matches!(
+                f.code,
+                rusqlite::ErrorCode::CannotOpen
+                    | rusqlite::ErrorCode::ReadOnly
+                    | rusqlite::ErrorCode::SystemIoFailure
+            )
+    );
+    if !readonly_shm {
+        return false;
+    }
+    let mut wal = db_path.as_os_str().to_owned();
+    wal.push("-wal");
+    fs::metadata(&wal).map_or(true, |m| m.len() == 0)
 }
 
 fn query_summaries(conn: &Connection) -> rusqlite::Result<HashMap<String, SummaryMeta>> {
@@ -145,15 +169,18 @@ fn query_summaries(conn: &Connection) -> rusqlite::Result<HashMap<String, Summar
     Ok(out)
 }
 
-fn open_readonly(path: &Path) -> Option<Connection> {
+fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    Connection::open_with_flags(path, flags).ok()
+    Connection::open_with_flags(path, flags)
 }
 
-fn open_immutable(path: &Path) -> Option<Connection> {
+fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let uri = format!("file:{}?mode=ro&immutable=1", encode_sqlite_uri_path(path.to_str()?));
-    Connection::open_with_flags(uri, flags).ok()
+    let Some(s) = path.to_str() else {
+        return Err(rusqlite::Error::InvalidPath(path.to_path_buf()));
+    };
+    let uri = format!("file:{}?mode=ro&immutable=1", encode_sqlite_uri_path(s));
+    Connection::open_with_flags(uri, flags)
 }
 
 fn encode_sqlite_uri_path(path: &str) -> String {
@@ -169,7 +196,7 @@ fn encode_sqlite_uri_path(path: &str) -> String {
     out
 }
 
-/// Reads the top-level `title:"..."` from `annotations/<session_id>.pbtxt`, if present.
+/// Reads the top-level user-edited or synced `title:"..."` from `annotations/<session_id>.pbtxt`, if present.
 pub fn annotation_title(agy_root: &Path, session_id: &str) -> Option<String> {
     let text = fs::read_to_string(agy_root.join("annotations").join(format!("{session_id}.pbtxt"))).ok()?;
     parse_pbtxt_title(&text)
@@ -183,11 +210,7 @@ fn parse_pbtxt_title(text: &str) -> Option<String> {
     let mut depth = 0usize;
     while i < bytes.len() {
         match bytes[i] {
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
+            b'#' => i = skip_ws_and_comments(bytes, i),
             b'"' | b'\'' => {
                 let quote = bytes[i];
                 i += 1;
@@ -218,7 +241,6 @@ fn parse_pbtxt_title(text: &str) -> Option<String> {
                             if let Some(title) = non_empty_trimmed(&val) {
                                 return Some(title);
                             }
-                            continue;
                         }
                     }
                 }
@@ -259,18 +281,6 @@ fn parse_pbtxt_string(rest: &str, quote: u8) -> Option<(String, usize)> {
             i += 1;
             let esc = *bytes.get(i)?;
             match esc {
-                b'"' => {
-                    out.push(b'"');
-                    i += 1;
-                }
-                b'\'' => {
-                    out.push(b'\'');
-                    i += 1;
-                }
-                b'\\' => {
-                    out.push(b'\\');
-                    i += 1;
-                }
                 b'n' => {
                     out.push(b'\n');
                     i += 1;
@@ -445,6 +455,7 @@ mod tests {
             first_workspace_path(r#"["file://localhost/Users/Demo/app?x=1#top"]"#).as_deref(),
             Some("/Users/Demo/app")
         );
+        assert_eq!(first_workspace_path(r#"["file:///Users/Demo/app#section"]"#).as_deref(), Some("/Users/Demo/app"));
         assert_eq!(
             first_workspace_path(r#"["https://example.com/a","file:///Users/Demo/%61%4F%ZZ"]"#).as_deref(),
             Some("/Users/Demo/aO%ZZ")
@@ -465,27 +476,62 @@ mod tests {
             nested { title:"inner" }
             note:"title:\"inside string\""
             title:""
-            title:"Fix \"quote\" \342\200\224 \x41\n\t\\slash"
+            title : # spaced comment
+              'Fix \'quote\' \342\200\224 \X41\x7\7\r\n\t\\slash'
             last_user_view_time:{seconds:123}
         "#;
-        assert_eq!(parse_pbtxt_title(raw).as_deref(), Some("Fix \"quote\" \u{2014} A\n\t\\slash"));
+        assert_eq!(parse_pbtxt_title(raw).as_deref(), Some("Fix 'quote' \u{2014} A\x07\x07\r\n\t\\slash"));
         assert_eq!(parse_pbtxt_title(r#"subtitle:"nope" title:"Real Title""#).as_deref(), Some("Real Title"));
         assert_eq!(parse_pbtxt_title(r#"title:"""#), None);
         assert_eq!(parse_pbtxt_title(r#"title:"unclosed"#), None);
+        assert_eq!(parse_pbtxt_title(r#"title:"bad \xZZ""#), None);
+        assert_eq!(parse_pbtxt_title(r#"title:"trailing \"#), None);
     }
 
     #[test]
-    fn load_summaries_handles_missing_corrupt_nulls_and_readonly_wal() {
+    fn load_summaries_handles_missing_corrupt_locked_nulls_and_readonly_wal() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(load_summaries(dir.path()), Summaries::Missing);
 
-        // Corrupt database reports Unreadable rather than Missing.
         let db_path = dir.path().join("conversation_summaries.db");
         fs::write(&db_path, b"not a sqlite file").unwrap();
         assert_eq!(load_summaries(dir.path()), Summaries::Unreadable);
         fs::remove_file(&db_path).unwrap();
 
-        // WAL DB with nullable columns in a read-only directory (no `-shm`) loads via immutable=1.
+        // Row-decoding failure (NULL conversation_id) and exclusive lock both return Unreadable.
+        let bad_dir = dir.path().join("bad-row");
+        fs::create_dir_all(&bad_dir).unwrap();
+        let bad_db = bad_dir.join("conversation_summaries.db");
+        {
+            let conn = Connection::open(&bad_db).unwrap();
+            conn.execute_batch(
+                "create table conversation_summaries (
+                    conversation_id text, title text, workspace_uris text,
+                    parent_conversation_id text, nesting_depth integer
+                );
+                insert into conversation_summaries values (null, 'x', '', '', 0);",
+            )
+            .unwrap();
+        }
+        assert_eq!(load_summaries(&bad_dir), Summaries::Unreadable);
+
+        let lock_dir = dir.path().join("locked");
+        fs::create_dir_all(&lock_dir).unwrap();
+        let lock_db = lock_dir.join("conversation_summaries.db");
+        let holder = Connection::open(&lock_db).unwrap();
+        holder
+            .execute_batch(
+                "create table conversation_summaries (
+                    conversation_id text primary key, title text, workspace_uris text,
+                    parent_conversation_id text, nesting_depth integer
+                );
+                begin exclusive;",
+            )
+            .unwrap();
+        assert_eq!(load_summaries(&lock_dir), Summaries::Unreadable);
+        drop(holder);
+
+        // WAL DB with nullable columns in a read-only directory (no `-shm`, no `-wal`) loads via immutable=1.
         let ro_dir = dir.path().join("ro#?%dir");
         fs::create_dir_all(&ro_dir).unwrap();
         let ro_db = ro_dir.join("conversation_summaries.db");
@@ -506,6 +552,7 @@ mod tests {
             .unwrap();
         }
         let _ = fs::remove_file(ro_dir.join("conversation_summaries.db-shm"));
+        let _ = fs::remove_file(ro_dir.join("conversation_summaries.db-wal"));
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
         let loaded = load_summaries(&ro_dir);
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();

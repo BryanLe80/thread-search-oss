@@ -489,22 +489,26 @@ impl UpdateTx<'_> {
         extract_keys: impl FnOnce(&str) -> (Vec<String>, Vec<PrKey>),
     ) -> rusqlite::Result<()> {
         let tx = &self.tx;
-        let row: Option<(i64, String, bool, String, bool)> = tx
+        let row: Option<(i64, String, bool, String, bool, Option<String>, String)> = tx
             .query_row(
-                "select id, title, title_custom, folder, folder_gone from threads where path = ?1",
+                "select id, title, title_custom, folder, folder_gone, last_cwd, project_folder
+                 from threads where path = ?1",
                 [path],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
             .optional()?;
-        let Some((id, stored_title, title_custom, stored_folder, stored_gone)) = row else {
+        let Some((id, stored_title, title_custom, stored_folder, stored_gone, stored_cwd, stored_project)) = row else {
             return Ok(());
         };
-        let title_changed = !title_custom && title.is_some_and(|t| t != stored_title);
-        let folder_changed = folder != stored_folder || folder_gone != stored_gone;
-        if !title_changed && !folder_changed {
+        let new_title = title.filter(|&t| !title_custom && t != stored_title);
+        let folder_changed = folder != stored_folder
+            || folder_gone != stored_gone
+            || stored_cwd.as_deref() != Some(last_cwd)
+            || stored_project != project_folder;
+        if new_title.is_none() && !folder_changed {
             return Ok(());
         }
-        if title_changed && let Some(t) = title {
+        if let Some(t) = new_title {
             tx.execute("update threads set title = ?2 where id = ?1", params![id, t])?;
             let (tickets, prs) = extract_keys(t);
             insert_keys(tx, id, &tickets, &prs)?;

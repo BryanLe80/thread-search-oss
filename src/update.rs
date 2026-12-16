@@ -43,9 +43,8 @@ pub struct Sources<'a> {
 }
 
 /// Brings the index up to date across all configured agent transcript roots in one transaction.
-/// A file whose size and mtime are unchanged is not opened, so the no-change path costs one
-/// directory scan, one `stat` and one `files` row query per file, one query for the known paths,
-/// and the commit.
+/// Unchanged transcript files are never opened; Antigravity threads still sync metadata changes
+/// from their summaries DB and annotation files.
 pub fn update(
     sources: &Sources<'_>,
     index: &Path,
