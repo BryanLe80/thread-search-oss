@@ -218,7 +218,7 @@ fn join_text(blocks: &[Block]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
-fn strip_reminders(text: &str) -> Cow<'_, str> {
+pub(crate) fn strip_reminders(text: &str) -> Cow<'_, str> {
     if !text.contains(REMINDER_OPEN) {
         return Cow::Borrowed(text);
     }
@@ -237,7 +237,7 @@ fn strip_reminders(text: &str) -> Cow<'_, str> {
 }
 
 /// Parses `YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)` to epoch seconds.
-fn parse_timestamp(s: &str) -> Option<i64> {
+pub(crate) fn parse_timestamp(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b' ') || b[13] != b':' || b[16] != b':' {
         return None;

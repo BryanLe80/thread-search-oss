@@ -1,8 +1,8 @@
 # thread-search
 
-`threads` keeps a local SQLite full-text index of your Claude Code conversation threads
-and searches it fast enough to run on every key press. It reads the transcripts that Claude
-Code writes under `~/.claude/projects` and never changes them.
+`threads` keeps a local SQLite full-text index of your Claude Code and Antigravity CLI
+conversation threads and searches it fast enough to run on every key press. It reads the
+transcripts under `~/.claude/projects` and `~/.gemini/antigravity-cli` and never changes them.
 
 ## Install
 
@@ -96,7 +96,8 @@ When another `update` or `rebuild` runs, `update` and `rebuild` print `busy: ano
 
 | Item | Default | Override |
 | --- | --- | --- |
-| Transcripts (read only) | `~/.claude/projects` | `THREADS_ROOT` |
+| Claude transcripts (read only) | `~/.claude/projects` | `THREADS_ROOT` |
+| Antigravity CLI data (read only) | `~/.gemini/antigravity-cli` | `THREADS_AGY_ROOT` (empty disables) |
 | Index | `~/Library/Application Support/thread-search/index.db` | `THREADS_INDEX` |
 
 The tool writes the index and its `-wal`, `-shm`, and `.lock` companions, nothing else. It

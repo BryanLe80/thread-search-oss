@@ -75,6 +75,7 @@ pub struct NewMessage {
 #[derive(Debug, Clone, Default)]
 pub struct ThreadChange {
     pub reset: bool,
+    pub agent: String,
     pub session_id: String,
     pub project_folder: String,
     pub desk_job: Option<bool>,
@@ -432,13 +433,14 @@ impl UpdateTx<'_> {
             self.delete_thread(path)?;
         }
         let tx = &self.tx;
+        let agent = if change.agent.is_empty() { "claude" } else { change.agent.as_str() };
         let id = match thread_id(tx, path)? {
             Some(id) => id,
             None => {
                 tx.execute(
                     "insert into threads(path, agent, session_id, project_folder, desk_job, folder, folder_gone)
-                     values(?1, 'claude', ?2, ?3, 0, ?4, ?5)",
-                    params![path, change.session_id, change.project_folder, change.folder, change.folder_gone],
+                     values(?1, ?2, ?3, ?4, 0, ?5, ?6)",
+                    params![path, agent, change.session_id, change.project_folder, change.folder, change.folder_gone],
                 )?;
                 tx.last_insert_rowid()
             }
@@ -472,6 +474,60 @@ impl UpdateTx<'_> {
         insert_keys(tx, id, change)?;
         write_title_row(tx, id)?;
         write_file_row(tx, path, state, false)
+    }
+
+    /// Updates title, folder, and title-derived keys when external metadata (such as Antigravity's
+    /// summaries database or annotations) changed without the transcript file itself growing.
+    pub fn sync_external_meta(
+        &mut self,
+        path: &str,
+        title: Option<&str>,
+        folder: &str,
+        folder_gone: bool,
+        last_cwd: Option<&str>,
+        project_folder: &str,
+        tickets: &[String],
+        prs: &[PrKey],
+    ) -> rusqlite::Result<bool> {
+        let tx = &self.tx;
+        let Some(id) = thread_id(tx, path)? else {
+            return Ok(false);
+        };
+        let (stored_title, stored_folder, stored_gone): (String, String, bool) = tx.query_row(
+            "select title, folder, folder_gone from threads where id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let title_changed = title.is_some_and(|t| t != stored_title);
+        let folder_changed = folder != stored_folder || folder_gone != stored_gone;
+        if !title_changed && !folder_changed {
+            return Ok(false);
+        }
+        if let Some(t) = title {
+            tx.execute("update threads set title = ?2 where id = ?1 and title_custom = 0", params![id, t])?;
+        }
+        if folder_changed {
+            tx.execute(
+                "update threads set folder = ?2, folder_gone = ?3, project_folder = ?4 where id = ?1",
+                params![id, folder, folder_gone, project_folder],
+            )?;
+            if let Some(cwd) = last_cwd {
+                tx.execute("update threads set last_cwd = ?2 where id = ?1", params![id, cwd])?;
+            }
+        }
+        if title_changed && (!tickets.is_empty() || !prs.is_empty()) {
+            let mut insert =
+                tx.prepare("insert or ignore into keys(thread_id, kind, value, repo) values(?1, ?2, ?3, ?4)")?;
+            for ticket in tickets {
+                insert.execute(params![id, KEY_TICKET, ticket, ""])?;
+            }
+            for pr in prs {
+                let repo = pr.repo.as_deref().map(str::to_lowercase).unwrap_or_default();
+                insert.execute(params![id, KEY_PR, pr.number.to_string(), repo])?;
+            }
+        }
+        write_title_row(tx, id)?;
+        Ok(true)
     }
 
     pub fn mark_scripted(&mut self, path: &str, state: &FileState) -> rusqlite::Result<()> {
