@@ -42,21 +42,11 @@ pub struct Sources<'a> {
     pub agy: Option<&'a Path>,
 }
 
-/// Brings the index up to date in one transaction. A file whose size and mtime are unchanged is
-/// not opened, so the no-change path costs one directory scan, one `stat` and one `files` row
-/// query per file, one query for the known paths, and the commit.
-pub fn update(
-    root: &Path,
-    index: &Path,
-    home: &Path,
-    dirs: &dyn Dirs,
-    now: i64,
-) -> Result<UpdateReport, Box<dyn Error>> {
-    update_sources(&Sources { claude: root, agy: None }, index, home, dirs, now)
-}
-
 /// Brings the index up to date across all configured agent transcript roots in one transaction.
-pub fn update_sources(
+/// A file whose size and mtime are unchanged is not opened, so the no-change path costs one
+/// directory scan, one `stat` and one `files` row query per file, one query for the known paths,
+/// and the commit.
+pub fn update(
     sources: &Sources<'_>,
     index: &Path,
     home: &Path,
@@ -66,20 +56,10 @@ pub fn update_sources(
     open_and_run(Store::open(index), sources, home, dirs, now)
 }
 
-/// Deletes the index and indexes everything again. The writer lock is taken before the delete and
-/// kept until the commit, so no other update can write to the file being replaced.
-pub fn rebuild(
-    root: &Path,
-    index: &Path,
-    home: &Path,
-    dirs: &dyn Dirs,
-    now: i64,
-) -> Result<UpdateReport, Box<dyn Error>> {
-    rebuild_sources(&Sources { claude: root, agy: None }, index, home, dirs, now)
-}
-
 /// Deletes the index and indexes everything again across all configured agent transcript roots.
-pub fn rebuild_sources(
+/// The writer lock is taken before the delete and kept until the commit, so no other update can
+/// write to the file being replaced.
+pub fn rebuild(
     sources: &Sources<'_>,
     index: &Path,
     home: &Path,
@@ -115,7 +95,7 @@ fn run(
     };
     let mut scan = scan_claude(sources.claude)?;
     if let Some(agy_root) = sources.agy {
-        scan_agy(agy_root, home, &mut scan);
+        scan_agy(agy_root, &mut scan);
     }
     let mut run = Run {
         tx,
@@ -253,7 +233,7 @@ fn scan_claude(root: &Path) -> io::Result<Scan> {
 
 /// Lists `<agy_root>/brain/<session_id>/.system_generated/logs/transcript.jsonl` for top-level
 /// Antigravity CLI conversations, skipping subagent children named in `conversation_summaries.db`.
-fn scan_agy(agy_root: &Path, home: &Path, scan: &mut Scan) {
+fn scan_agy(agy_root: &Path, scan: &mut Scan) {
     let brain = agy_root.join("brain");
     let entries = match fs::read_dir(&brain) {
         Ok(entries) => entries,
@@ -263,8 +243,14 @@ fn scan_agy(agy_root: &Path, home: &Path, scan: &mut Scan) {
             return;
         }
     };
-    let summaries = agy::load_summaries(agy_root);
-    let home_slug = slug(&home.to_string_lossy());
+    let summaries = match agy::load_summaries(agy_root) {
+        agy::Summaries::Loaded(map) => map,
+        agy::Summaries::Missing => std::collections::HashMap::new(),
+        agy::Summaries::Unreadable => {
+            scan.unlisted_prefixes.push(brain);
+            return;
+        }
+    };
     for entry in entries {
         let Ok(entry) = entry else {
             scan.unlisted_prefixes.push(brain);
@@ -306,11 +292,10 @@ fn scan_agy(agy_root: &Path, home: &Path, scan: &mut Scan) {
         let title = agy::annotation_title(agy_root, &session_id)
             .or_else(|| summary.and_then(|m| m.title.clone()));
         let workspace = summary.and_then(|m| m.workspace.clone());
-        let project_folder = workspace.as_deref().map(slug).unwrap_or_else(|| home_slug.clone());
         scan.files.push(Transcript {
             agent: AgentKind::Antigravity,
             path,
-            project_folder,
+            project_folder: String::new(),
             session_id,
             size: meta.size(),
             mtime_ns: meta.mtime() * NANOS_PER_SECOND + meta.mtime_nsec(),
@@ -371,18 +356,17 @@ impl Run<'_, '_> {
                         None if append => self.tx.last_cwd(&t.path)?,
                         None => None,
                     },
-                    AgentKind::Antigravity => self.agy_cwd(t, append)?,
+                    AgentKind::Antigravity => {
+                        let cwd = self.agy_cwd(t, append)?;
+                        change.project_folder = slug(&cwd);
+                        change.last_cwd = Some(cwd.clone());
+                        if let Some(title) = &t.title {
+                            add_text_keys(title, &mut change.tickets, &mut change.prs);
+                            change.title_ai = Some(title.clone());
+                        }
+                        Some(cwd)
+                    }
                 };
-                if t.agent == AgentKind::Antigravity {
-                    if let Some(ref c) = cwd {
-                        change.last_cwd = Some(c.clone());
-                        change.project_folder = slug(c);
-                    }
-                    if let Some(title) = &t.title {
-                        add_text_keys(title, &mut change.tickets, &mut change.prs);
-                        change.title_ai = Some(title.clone());
-                    }
-                }
                 let folder = self.folders.resolve(&change.project_folder, cwd.as_deref());
                 change.folder = folder.path.to_string_lossy().into_owned();
                 change.folder_gone = folder.state == FolderState::Gone;
@@ -398,38 +382,36 @@ impl Run<'_, '_> {
     }
 
     /// Antigravity workspace priority: current summary workspace -> stored cwd (protects against a
-    /// transiently locked summaries DB) -> home (`~`).
-    fn agy_cwd(&self, t: &Transcript, keep_stored: bool) -> rusqlite::Result<Option<String>> {
+    /// cleared or missing summary entry) -> home (`~`).
+    fn agy_cwd(&self, t: &Transcript, keep_stored: bool) -> rusqlite::Result<String> {
         if let Some(ws) = &t.workspace {
-            return Ok(Some(ws.clone()));
+            return Ok(ws.clone());
         }
         if keep_stored && let Some(stored) = self.tx.last_cwd(&t.path)? {
-            return Ok(Some(stored));
+            return Ok(stored);
         }
-        Ok(Some(self.home.to_string_lossy().into_owned()))
+        Ok(self.home.to_string_lossy().into_owned())
     }
 
     fn sync_agy_meta(&mut self, t: &Transcript) -> rusqlite::Result<()> {
         let cwd = self.agy_cwd(t, true)?;
-        let project_folder = cwd.as_deref().map(slug).unwrap_or_else(|| t.project_folder.clone());
-        let folder = self.folders.resolve(&project_folder, cwd.as_deref());
+        let project_folder = slug(&cwd);
+        let folder = self.folders.resolve(&project_folder, Some(&cwd));
         let folder_str = folder.path.to_string_lossy().into_owned();
-        let mut tickets = Vec::new();
-        let mut prs = Vec::new();
-        if let Some(title) = &t.title {
-            add_text_keys(title, &mut tickets, &mut prs);
-        }
-        let _ = self.tx.sync_external_meta(
+        self.tx.sync_external_meta(
             &t.path,
             t.title.as_deref(),
             &folder_str,
             folder.state == FolderState::Gone,
-            cwd.as_deref(),
+            &cwd,
             &project_folder,
-            &tickets,
-            &prs,
-        )?;
-        Ok(())
+            |title| {
+                let mut tickets = Vec::new();
+                let mut prs = Vec::new();
+                add_text_keys(title, &mut tickets, &mut prs);
+                (tickets, prs)
+            },
+        )
     }
 
     fn read(&mut self, t: &Transcript, known: Option<&FileState>) -> io::Result<Outcome> {

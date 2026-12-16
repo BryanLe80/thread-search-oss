@@ -9,7 +9,7 @@ use thread_search::folder::{Dirs, RealDirs};
 use thread_search::output::{State, display_safe, human_search, json_text, stats_text, update_line};
 use thread_search::search::{SearchResult, parse_query, search};
 use thread_search::store::Store;
-use thread_search::update::{Sources, UpdateReport, rebuild_sources, update_sources};
+use thread_search::update::{Sources, UpdateReport, rebuild, update};
 
 const USAGE: &str = "usage: threads update | rebuild | stats | search [--json] [--limit N] [--] <words...>";
 const DEFAULT_LIMIT: usize = 20;
@@ -121,8 +121,8 @@ type Writer = fn(&Sources<'_>, &Path, &Path, &dyn Dirs, i64) -> Result<UpdateRep
 fn run(command: Command) -> Result<(), Box<dyn Error>> {
     let paths = paths()?;
     match command {
-        Command::Update => run_writer(&paths, update_sources),
-        Command::Rebuild => run_writer(&paths, rebuild_sources),
+        Command::Update => run_writer(&paths, update),
+        Command::Rebuild => run_writer(&paths, rebuild),
         Command::Stats => stats(&paths),
         Command::Search(args) => run_search(&paths, &args),
     }

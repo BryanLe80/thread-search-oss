@@ -2,6 +2,7 @@ mod common;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -9,7 +10,7 @@ use common::{Fx, NOW};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use thread_search::folder::RealDirs;
-use thread_search::update::{Sources, update_sources};
+use thread_search::update::{Sources, update};
 
 struct AgyFx {
     fx: Fx,
@@ -72,18 +73,20 @@ impl AgyFx {
 
     fn update(&self) -> thread_search::update::UpdateReport {
         let sources = Sources { claude: &self.fx.root, agy: Some(&self.agy_root) };
-        update_sources(&sources, &self.fx.index, &self.fx.work, &RealDirs, NOW).unwrap()
+        update(&sources, &self.fx.index, &self.fx.work, &RealDirs, NOW).unwrap()
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_threads"));
+        cmd.env("THREADS_ROOT", &self.fx.root)
+            .env("THREADS_AGY_ROOT", &self.agy_root)
+            .env("THREADS_INDEX", &self.fx.index)
+            .env("HOME", &self.fx.work);
+        cmd
     }
 
     fn cli(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_threads"))
-            .env("THREADS_ROOT", &self.fx.root)
-            .env("THREADS_AGY_ROOT", &self.agy_root)
-            .env("THREADS_INDEX", &self.fx.index)
-            .env("HOME", &self.fx.work)
-            .args(args)
-            .output()
-            .unwrap()
+        self.command().args(args).output().unwrap()
     }
 }
 
@@ -128,7 +131,6 @@ fn indexes_agy_threads_alongside_claude_and_skips_subagents() {
     let app_dir = afx.fx.work.join("my app");
     fs::create_dir_all(&app_dir).unwrap();
 
-    // One Claude thread and one top-level Antigravity thread, plus an Antigravity child subagent.
     afx.fx.thread("widgets", "claude-1").user("shared keyword alpha").assistant("claude ok").write();
 
     let agy_id = "7c997f08-ecd2-43bb-be6b-f10b8828b5be";
@@ -142,12 +144,18 @@ fn indexes_agy_threads_alongside_claude_and_skips_subagents() {
         ],
     );
 
-    let child_id = "de3e0554-9791-47e3-bcf2-054f334f010f";
-    afx.summary(child_id, "", &workspace_uri(&app_dir), agy_id, 1);
-    afx.append_lines(child_id, &[user_line("subagent secret phrase", "2026-12-16T02:21:05Z")]);
+    // Subagent by parent_conversation_id alone (depth 0) and by nesting_depth alone (empty parent).
+    let child_by_parent = "de3e0554-9791-47e3-bcf2-054f334f010f";
+    afx.summary(child_by_parent, "", &workspace_uri(&app_dir), agy_id, 0);
+    afx.append_lines(child_by_parent, &[user_line("parentonly secret phrase", "2026-12-16T02:21:05Z")]);
 
-    // Auxiliary brain directory without a transcript is ignored.
+    let child_by_depth = "5ca5bda9-40ab-4eaa-9a11-89ccc299faa3";
+    afx.summary(child_by_depth, "", &workspace_uri(&app_dir), "", 1);
+    afx.append_lines(child_by_depth, &[user_line("depthonly secret phrase", "2026-12-16T02:21:06Z")]);
+
+    // Auxiliary and dot-prefixed brain directories are skipped.
     fs::create_dir_all(afx.agy_root.join("brain/tempmediaStorage")).unwrap();
+    afx.append_lines(".hidden-session", &[user_line("dotdir secret phrase", "2026-12-16T02:21:07Z")]);
 
     let report = afx.update();
     assert_eq!(report.scanned, 2);
@@ -164,17 +172,23 @@ fn indexes_agy_threads_alongside_claude_and_skips_subagents() {
     assert_eq!(agy_hit.keys, vec!["DEMO-42"]);
     assert_eq!(agy_hit.prompts, 1);
 
-    // Thinking, tool output, and subagents are never indexed.
+    let reply_res = afx.fx.search(&["indexed", "reply"]);
+    assert_eq!(reply_res.results.len(), 1);
+    assert_eq!(reply_res.results[0].session_id, agy_id);
+    assert_eq!(reply_res.results[0].match_role, "assistant");
+
     assert!(afx.fx.search(&["internal", "thoughts"]).results.is_empty());
     assert!(afx.fx.search(&["zzzunique"]).results.is_empty());
-    assert!(afx.fx.search(&["subagent", "secret"]).results.is_empty());
+    assert!(afx.fx.search(&["parentonly", "secret"]).results.is_empty());
+    assert!(afx.fx.search(&["depthonly", "secret"]).results.is_empty());
+    assert!(afx.fx.search(&["dotdir", "secret"]).results.is_empty());
 }
 
 #[test]
-fn missing_workspace_uri_falls_back_to_home() {
+fn missing_workspace_uri_falls_back_to_home_and_missing_db_still_indexes() {
     let afx = AgyFx::new();
+    fs::remove_file(afx.agy_root.join("conversation_summaries.db")).unwrap();
     let agy_id = "42612b90-6355-4e7c-913a-3859b6fd0f44";
-    afx.summary(agy_id, "Home Fallback Thread", "", "", 0);
     afx.append_lines(agy_id, &[user_line("fallback tilde check", "2026-12-16T02:20:44Z")]);
 
     afx.update();
@@ -187,39 +201,83 @@ fn missing_workspace_uri_falls_back_to_home() {
 }
 
 #[test]
-fn title_updates_sync_without_transcript_change_and_appends_stay_incremental() {
+fn external_meta_syncs_title_keys_and_workspace_and_retains_stored_cwd() {
     let afx = AgyFx::new();
+    let dir_a = afx.fx.work.join("proj-a");
+    let dir_b = afx.fx.work.join("proj-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
     let agy_id = "bef6c269-2244-40de-b47b-191de4328341";
-    afx.summary(agy_id, "Original Agy Title", "", "", 0);
+    afx.summary(agy_id, "Original Agy Title", &workspace_uri(&dir_a), "", 0);
     afx.append_lines(agy_id, &[user_line("initial prompt", "2026-12-16T02:20:44Z")]);
     afx.update();
-    assert_eq!(afx.fx.search(&["original"]).results.len(), 1);
+    assert_eq!(afx.fx.search(&["original"]).results[0].folder, dir_a.to_str().unwrap());
 
-    // Rename via annotation file without modifying transcript.jsonl.
-    afx.annotation(agy_id, "Renamed Push Option");
+    // Update annotation title (with ticket/PR keys) and workspace without touching transcript.jsonl.
+    afx.annotation(agy_id, "Renamed DEMO-77 PR #12");
+    afx.summary(agy_id, "Original Agy Title", &workspace_uri(&dir_b), "", 0);
     let report = afx.update();
     assert_eq!(report.unchanged, 1);
     assert_eq!(report.reindexed, 0);
-    let renamed = afx.fx.search(&["renamed"]);
+    let renamed = afx.fx.search(&["DEMO-77"]);
     assert_eq!(renamed.results.len(), 1);
-    assert_eq!(renamed.results[0].title, "Renamed Push Option");
+    assert_eq!(renamed.results[0].title, "Renamed DEMO-77 PR #12");
+    assert_eq!(renamed.results[0].folder, dir_b.to_str().unwrap());
+    assert_eq!(renamed.results[0].keys, vec!["DEMO-77", "#12"]);
 
-    // Append a new turn to the same transcript.
+    // Clearing workspace_uris retains the stored non-home cwd on unchanged and appended updates.
+    afx.summary(agy_id, "Original Agy Title", "", "", 0);
+    assert_eq!(afx.update().unchanged, 1);
+    assert_eq!(afx.fx.search(&["renamed"]).results[0].folder, dir_b.to_str().unwrap());
+
     afx.append_lines(agy_id, &[user_line("second turn payload", "2026-12-16T02:25:00Z")]);
     let report = afx.update();
     assert_eq!(report.appended, 1);
     assert_eq!(report.reindexed, 0);
-    assert_eq!(afx.fx.search(&["payload"]).results[0].prompts, 2);
+    let hit = &afx.fx.search(&["payload"]).results[0];
+    assert_eq!(hit.prompts, 2);
+    assert_eq!(hit.folder, dir_b.to_str().unwrap());
 }
 
 #[test]
-fn cli_outputs_antigravity_agent_and_agy_resume_line() {
+fn unreadable_brain_and_corrupt_summaries_retain_indexed_threads_and_skip_subagents() {
+    let afx = AgyFx::new();
+    let agy_id = "ebfdc95c-af2c-4ae5-bfe4-2f840b5db8fb";
+    let child_id = "8064c6cd-d876-413c-8059-94ce1d745d4e";
+    afx.summary(agy_id, "Kept Thread", &workspace_uri(&afx.fx.work), "", 0);
+    afx.summary(child_id, "", &workspace_uri(&afx.fx.work), agy_id, 1);
+    afx.append_lines(agy_id, &[user_line("kept payload", "2026-12-16T02:20:44Z")]);
+    afx.append_lines(child_id, &[user_line("subagent payload", "2026-12-16T02:20:45Z")]);
+    afx.update();
+    assert_eq!(afx.fx.search(&["kept"]).results.len(), 1);
+
+    // Corrupting conversation_summaries.db keeps existing threads and does not index subagents.
+    let db_path = afx.agy_root.join("conversation_summaries.db");
+    fs::write(&db_path, b"corrupt").unwrap();
+    let report = afx.update();
+    assert_eq!(report.removed, 0);
+    assert_eq!(afx.fx.search(&["kept"]).results.len(), 1);
+    assert!(afx.fx.search(&["subagent"]).results.is_empty());
+
+    // Unreadable brain directory also retains existing threads.
+    let brain = afx.agy_root.join("brain");
+    fs::set_permissions(&brain, fs::Permissions::from_mode(0o000)).unwrap();
+    let report = afx.update();
+    fs::set_permissions(&brain, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(report.removed, 0);
+    assert_eq!(afx.fx.search(&["kept"]).results.len(), 1);
+}
+
+#[test]
+fn cli_defaults_to_home_agy_root_outputs_agy_resume_and_honors_disable() {
     let afx = AgyFx::new();
     let agy_id = "04013efc-7337-4661-8db1-1092d6cd0a22";
     afx.summary(agy_id, "Send Keybind", &workspace_uri(&afx.fx.work), "", 0);
     afx.append_lines(agy_id, &[user_line("remap send keybind", "2026-12-16T02:20:44Z")]);
 
-    let upd = afx.cli(&["update"]);
+    // Default $HOME/.gemini/antigravity-cli discovery with THREADS_AGY_ROOT unset.
+    let upd = afx.command().env_remove("THREADS_AGY_ROOT").args(["update"]).output().unwrap();
     assert_eq!(upd.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&upd.stderr));
 
     let json_out = afx.cli(&["search", "--json", "keybind"]);
@@ -233,12 +291,11 @@ fn cli_outputs_antigravity_agent_and_agy_resume_line() {
     let text = String::from_utf8(human_out.stdout).unwrap();
     assert!(text.contains(&format!("agy --resume {agy_id}")), "{text}");
 
-    // Empty THREADS_AGY_ROOT disables Antigravity scanning.
-    let disabled = Command::new(env!("CARGO_BIN_EXE_threads"))
-        .env("THREADS_ROOT", &afx.fx.root)
+    // Run from agy_root so a relative "" path would find `./brain` if not disabled.
+    let disabled = afx
+        .command()
+        .current_dir(&afx.agy_root)
         .env("THREADS_AGY_ROOT", "")
-        .env("THREADS_INDEX", &afx.fx.index)
-        .env("HOME", &afx.fx.work)
         .args(["rebuild"])
         .output()
         .unwrap();

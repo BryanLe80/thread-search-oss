@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -7,7 +8,7 @@ use memchr::memmem;
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 
-use crate::transcript::{Item, Parsed, Role, parse_timestamp, strip_reminders};
+use crate::transcript::{Item, Parsed, Role, parse_timestamp, strip_reminders, strip_tag_blocks};
 
 pub const AGENT: &str = "antigravity";
 
@@ -26,6 +27,13 @@ pub struct SummaryMeta {
     pub is_child: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Summaries {
+    Missing,
+    Loaded(HashMap<String, SummaryMeta>),
+    Unreadable,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Raw {
@@ -40,8 +48,7 @@ fn wanted(line: &[u8]) -> bool {
     WANTED_TYPES.iter().any(|needle| memmem::find(line, needle).is_some())
 }
 
-/// Parses one line of an Antigravity CLI `transcript.jsonl`.
-/// `None` means the line is not wanted or not valid JSON.
+/// Parses one line of an Antigravity CLI `transcript.jsonl`; follows `transcript::parse_line`.
 pub fn parse_line(line: &[u8]) -> Option<Parsed> {
     if !wanted(line) {
         return None;
@@ -53,10 +60,11 @@ pub fn parse_line(line: &[u8]) -> Option<Parsed> {
             let cleaned = clean_prompt(c);
             (!cleaned.is_empty()).then_some(Item::Message { role: Role::User, text: cleaned })
         }),
-        "PLANNER_RESPONSE" => raw.content.as_deref().and_then(|c| {
-            let text = c.trim();
-            (!text.is_empty()).then(|| Item::Message { role: Role::Assistant, text: text.to_string() })
-        }),
+        "PLANNER_RESPONSE" => raw
+            .content
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .map(|text| Item::Message { role: Role::Assistant, text }),
         _ => None,
     };
     Some(Parsed {
@@ -68,13 +76,15 @@ pub fn parse_line(line: &[u8]) -> Option<Parsed> {
 
 /// Extracts the typed prompt from an Antigravity `USER_INPUT` envelope, dropping injected metadata
 /// blocks so snippets and FTS terms match what the user wrote.
-pub fn clean_prompt(raw: &str) -> String {
-    let body = if let Some(inner) = extract_between(raw, USER_REQ_OPEN, USER_REQ_CLOSE) {
-        inner.to_string()
+fn clean_prompt(raw: &str) -> String {
+    let body: Cow<'_, str> = if let Some(inner) = extract_between(raw, USER_REQ_OPEN, USER_REQ_CLOSE) {
+        Cow::Borrowed(inner)
     } else {
-        let mut s = raw.to_string();
+        let mut s = Cow::Borrowed(raw);
         for (open, close) in META_TAGS {
-            s = strip_tag_blocks(&s, open, close);
+            if let Cow::Owned(next) = strip_tag_blocks(&s, open, close) {
+                s = Cow::Owned(next);
+            }
         }
         s
     };
@@ -87,39 +97,35 @@ fn extract_between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str
     Some(&text[start..start + end])
 }
 
-fn strip_tag_blocks(text: &str, open: &str, close: &str) -> String {
-    if !text.contains(open) {
-        return text.to_string();
+/// Loads conversation titles, workspace paths, and parent/child relationships from Antigravity's
+/// local SQLite database. Distinguishes a missing database from an unreadable or locked one so the
+/// caller never fails open and indexes subagents when the database is transiently locked.
+pub fn load_summaries(agy_root: &Path) -> Summaries {
+    let db_path = agy_root.join("conversation_summaries.db");
+    match fs::metadata(&db_path) {
+        Ok(m) if m.is_file() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Summaries::Missing,
+        _ => return Summaries::Unreadable,
     }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(open) {
-        out.push_str(&rest[..start]);
-        match rest[start + open.len()..].find(close) {
-            Some(end) => rest = &rest[start + open.len() + end + close.len()..],
-            None => return out,
-        }
+    if let Some(map) = open_readonly(&db_path).and_then(|conn| query_summaries(&conn).ok()) {
+        return Summaries::Loaded(map);
     }
-    out.push_str(rest);
-    out
+    // SQLite defers WAL/-shm access until `prepare()`, so a WAL DB in a read-only dir without
+    // `-shm` fails at query time rather than at `open_with_flags`; retry with `immutable=1`.
+    if let Some(map) = open_immutable(&db_path).and_then(|conn| query_summaries(&conn).ok()) {
+        return Summaries::Loaded(map);
+    }
+    Summaries::Unreadable
 }
 
-/// Loads conversation titles, workspace paths, and parent/child relationships from Antigravity's
-/// local SQLite database. Returns an empty map if the database is absent or temporarily unreadable,
-/// so indexing still proceeds from the transcripts on disk.
-pub fn load_summaries(agy_root: &Path) -> HashMap<String, SummaryMeta> {
-    let db_path = agy_root.join("conversation_summaries.db");
-    let Some(conn) = open_readonly(&db_path) else {
-        return HashMap::new();
-    };
+fn query_summaries(conn: &Connection) -> rusqlite::Result<HashMap<String, SummaryMeta>> {
     let _ = conn.busy_timeout(Duration::from_millis(200));
-    let Ok(mut stmt) = conn.prepare(
-        "select conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth
+    let mut stmt = conn.prepare(
+        "select conversation_id, coalesce(title, ''), coalesce(workspace_uris, ''),
+                coalesce(parent_conversation_id, ''), coalesce(nesting_depth, 0)
          from conversation_summaries",
-    ) else {
-        return HashMap::new();
-    };
-    let Ok(rows) = stmt.query_map([], |r| {
+    )?;
+    let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -127,32 +133,27 @@ pub fn load_summaries(agy_root: &Path) -> HashMap<String, SummaryMeta> {
             r.get::<_, String>(3)?,
             r.get::<_, i64>(4)?,
         ))
-    }) else {
-        return HashMap::new();
-    };
+    })?;
     let mut out = HashMap::new();
-    for row in rows.flatten() {
-        let (id, title, workspace_uris, parent_id, depth) = row;
+    for row in rows {
+        let (id, title, workspace_uris, parent_id, depth) = row?;
         let title = non_empty_trimmed(&title);
         let workspace = first_workspace_path(&workspace_uris);
         let is_child = !parent_id.trim().is_empty() || depth > 0;
         out.insert(id, SummaryMeta { title, workspace, is_child });
     }
-    out
+    Ok(out)
 }
 
-/// Opens SQLite read-only without creating files or touching WAL headers; falls back to
-/// `immutable=1` when a WAL database has no active `-shm` file.
 fn open_readonly(path: &Path) -> Option<Connection> {
-    if !path.is_file() {
-        return None;
-    }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    if let Ok(conn) = Connection::open_with_flags(path, flags) {
-        return Some(conn);
-    }
+    Connection::open_with_flags(path, flags).ok()
+}
+
+fn open_immutable(path: &Path) -> Option<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let uri = format!("file:{}?mode=ro&immutable=1", encode_sqlite_uri_path(path.to_str()?));
-    Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI).ok()
+    Connection::open_with_flags(uri, flags).ok()
 }
 
 fn encode_sqlite_uri_path(path: &str) -> String {
@@ -168,54 +169,153 @@ fn encode_sqlite_uri_path(path: &str) -> String {
     out
 }
 
-/// Reads the user-edited or synced `title:"..."` from `annotations/<session_id>.pbtxt`, if present.
+/// Reads the top-level `title:"..."` from `annotations/<session_id>.pbtxt`, if present.
 pub fn annotation_title(agy_root: &Path, session_id: &str) -> Option<String> {
     let text = fs::read_to_string(agy_root.join("annotations").join(format!("{session_id}.pbtxt"))).ok()?;
     parse_pbtxt_title(&text)
 }
 
+/// Walks protobuf text tokens at brace depth 0, skipping `#` comments, quoted strings, and nested
+/// `{ ... }` messages so only a top-level `title:` string field matches.
 fn parse_pbtxt_title(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut i = 0;
+    let mut depth = 0usize;
     while i < bytes.len() {
-        let Some(pos) = text[i..].find("title") else {
-            return None;
-        };
-        let key_start = i + pos;
-        let before_ok = key_start == 0 || !bytes[key_start - 1].is_ascii_alphanumeric() && bytes[key_start - 1] != b'_';
-        let mut cursor = key_start + "title".len();
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        if before_ok && cursor < bytes.len() && bytes[cursor] == b':' {
-            cursor += 1;
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
+        match bytes[i] {
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
             }
-            if cursor < bytes.len() && bytes[cursor] == b'"' {
-                return parse_pbtxt_string(&text[cursor + 1..]).and_then(|s| non_empty_trimmed(&s));
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                let (_, consumed) = parse_pbtxt_string(&text[i..], quote)?;
+                i += consumed;
             }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if depth == 0 && &text[start..i] == "title" {
+                    let mut c = skip_ws_and_comments(bytes, i);
+                    if c < bytes.len() && bytes[c] == b':' {
+                        c = skip_ws_and_comments(bytes, c + 1);
+                        if c < bytes.len() && (bytes[c] == b'"' || bytes[c] == b'\'') {
+                            let quote = bytes[c];
+                            let (val, consumed) = parse_pbtxt_string(&text[c + 1..], quote)?;
+                            i = c + 1 + consumed;
+                            if let Some(title) = non_empty_trimmed(&val) {
+                                return Some(title);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
         }
-        i = key_start + "title".len();
     }
     None
 }
 
-fn parse_pbtxt_string(rest: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            },
-            other => out.push(other),
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else {
+            return i;
+        }
+    }
+}
+
+/// Decodes a protobuf text string literal (including `\NNN` octal and `\xHH` hex UTF-8 byte
+/// escapes) and returns the decoded string plus bytes consumed through the closing quote.
+fn parse_pbtxt_string(rest: &str, quote: u8) -> Option<(String, usize)> {
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == quote {
+            return Some((String::from_utf8_lossy(&out).into_owned(), i + 1));
+        }
+        if b == b'\\' {
+            i += 1;
+            let esc = *bytes.get(i)?;
+            match esc {
+                b'"' => {
+                    out.push(b'"');
+                    i += 1;
+                }
+                b'\'' => {
+                    out.push(b'\'');
+                    i += 1;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 1;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 1;
+                }
+                b'0'..=b'7' => {
+                    let mut val = (esc - b'0') as u32;
+                    i += 1;
+                    for _ in 0..2 {
+                        if let Some(&d @ b'0'..=b'7') = bytes.get(i) {
+                            val = (val << 3) | (d - b'0') as u32;
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push(val as u8);
+                }
+                b'x' | b'X' => {
+                    i += 1;
+                    let h1 = hex_val(*bytes.get(i)?)?;
+                    i += 1;
+                    let byte = if let Some(h2) = bytes.get(i).and_then(|&c| hex_val(c)) {
+                        i += 1;
+                        (h1 << 4) | h2
+                    } else {
+                        h1
+                    };
+                    out.push(byte);
+                }
+                other => {
+                    out.push(other);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(b);
+            i += 1;
         }
     }
     None
@@ -227,7 +327,7 @@ fn non_empty_trimmed(s: &str) -> Option<String> {
 }
 
 /// Parses `workspace_uris` (JSON array of `file://` URIs) and returns the first local absolute path.
-pub fn first_workspace_path(raw: &str) -> Option<String> {
+fn first_workspace_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -245,8 +345,13 @@ fn file_uri_to_path(uri: &str) -> Option<String> {
     let raw = uri
         .strip_prefix("file://localhost")
         .or_else(|| uri.strip_prefix("file://"))?;
+    let raw = raw.split(['?', '#']).next().unwrap_or(raw);
+    if !raw.starts_with('/') {
+        return None;
+    }
     let decoded = percent_decode(raw)?;
-    (decoded.starts_with('/') && decoded.len() > 1 || decoded == "/").then_some(decoded)
+    let trimmed = decoded.trim_end_matches('/');
+    Some(if trimmed.is_empty() { "/".to_string() } else { trimmed.to_string() })
 }
 
 fn percent_decode(s: &str) -> Option<String> {
@@ -280,6 +385,8 @@ fn hex_val(b: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[test]
@@ -289,6 +396,12 @@ mod tests {
 
         let bare = "plain prompt\n<ADDITIONAL_METADATA>\nx\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\ny\n</USER_SETTINGS_CHANGE>";
         assert_eq!(clean_prompt(bare), "plain prompt");
+
+        let reminded = "<USER_REQUEST>\n<system-reminder>injected</system-reminder>real ask\n</USER_REQUEST>";
+        assert_eq!(clean_prompt(reminded), "real ask");
+
+        let unclosed = "before meta<ADDITIONAL_METADATA>\nnever closed";
+        assert_eq!(clean_prompt(unclosed), "before meta");
     }
 
     #[test]
@@ -301,32 +414,108 @@ mod tests {
         let implicit = br#"{"step_index":0,"source":"SYSTEM","type":"USER_INPUT","content":"auto"}"#;
         assert_eq!(parse_line(implicit).unwrap().item, None);
 
+        let meta_only = br#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"}"#;
+        assert_eq!(parse_line(meta_only).unwrap().item, None);
+
         let reply = br#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-16T02:21:00Z","thinking":"secret","content":"all set"}"#;
         assert_eq!(
             parse_line(reply).unwrap().item,
             Some(Item::Message { role: Role::Assistant, text: "all set".into() })
         );
 
+        let blank_reply = br#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","content":"   \n\t  "}"#;
+        assert_eq!(parse_line(blank_reply).unwrap().item, None);
+
         let tool_only = br#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"hmm","tool_calls":[{"name":"read_file"}]}"#;
         assert_eq!(parse_line(tool_only).unwrap().item, None);
 
         let generic = br#"{"step_index":2,"source":"MODEL","type":"GENERIC","content":"command output"}"#;
         assert!(parse_line(generic).is_none());
+
+        assert!(parse_line(br#"{"type":"USER_INPUT", not json"#).is_none());
     }
 
     #[test]
     fn parses_file_workspace_uris_with_percent_encoding() {
-        assert_eq!(first_workspace_path(r#"["file:///Users/Demo/My%20Project"]"#).as_deref(), Some("/Users/Demo/My Project"));
-        assert_eq!(first_workspace_path(r#"["file://localhost/Users/Demo/app"]"#).as_deref(), Some("/Users/Demo/app"));
+        assert_eq!(
+            first_workspace_path(r#"["file:///Users/Demo/My%20Project/"]"#).as_deref(),
+            Some("/Users/Demo/My Project")
+        );
+        assert_eq!(
+            first_workspace_path(r#"["file://localhost/Users/Demo/app?x=1#top"]"#).as_deref(),
+            Some("/Users/Demo/app")
+        );
+        assert_eq!(
+            first_workspace_path(r#"["https://example.com/a","file:///Users/Demo/%61%4F%ZZ"]"#).as_deref(),
+            Some("/Users/Demo/aO%ZZ")
+        );
+        assert_eq!(first_workspace_path(r#"["file://%2Fetc%2Fpasswd"]"#), None);
+        assert_eq!(first_workspace_path(r#"["file://relative/path"]"#), None);
+        assert_eq!(first_workspace_path(r#"["file:///Users/Demo/%FF"]"#), None);
+        assert_eq!(first_workspace_path(r#"["file:///"]"#).as_deref(), Some("/"));
         assert_eq!(first_workspace_path(""), None);
         assert_eq!(first_workspace_path("[]"), None);
+        assert_eq!(first_workspace_path("{not json"), None);
     }
 
     #[test]
-    fn parses_pbtxt_title_with_escapes() {
-        let raw = r#"title:"Fix \"quote\" & \\slash"  last_user_view_time:{seconds:123}"#;
-        assert_eq!(parse_pbtxt_title(raw).as_deref(), Some(r#"Fix "quote" & \slash"#));
+    fn parses_pbtxt_title_with_escapes_comments_and_nested_blocks() {
+        let raw = r#"
+            # title:"commented out"
+            nested { title:"inner" }
+            note:"title:\"inside string\""
+            title:""
+            title:"Fix \"quote\" \342\200\224 \x41\n\t\\slash"
+            last_user_view_time:{seconds:123}
+        "#;
+        assert_eq!(parse_pbtxt_title(raw).as_deref(), Some("Fix \"quote\" \u{2014} A\n\t\\slash"));
         assert_eq!(parse_pbtxt_title(r#"subtitle:"nope" title:"Real Title""#).as_deref(), Some("Real Title"));
         assert_eq!(parse_pbtxt_title(r#"title:"""#), None);
+        assert_eq!(parse_pbtxt_title(r#"title:"unclosed"#), None);
+    }
+
+    #[test]
+    fn load_summaries_handles_missing_corrupt_nulls_and_readonly_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_summaries(dir.path()), Summaries::Missing);
+
+        // Corrupt database reports Unreadable rather than Missing.
+        let db_path = dir.path().join("conversation_summaries.db");
+        fs::write(&db_path, b"not a sqlite file").unwrap();
+        assert_eq!(load_summaries(dir.path()), Summaries::Unreadable);
+        fs::remove_file(&db_path).unwrap();
+
+        // WAL DB with nullable columns in a read-only directory (no `-shm`) loads via immutable=1.
+        let ro_dir = dir.path().join("ro#?%dir");
+        fs::create_dir_all(&ro_dir).unwrap();
+        let ro_db = ro_dir.join("conversation_summaries.db");
+        {
+            let conn = Connection::open(&ro_db).unwrap();
+            conn.pragma_update(None, "journal_mode", "wal").unwrap();
+            conn.execute_batch(
+                "create table conversation_summaries (
+                    conversation_id text primary key,
+                    title text,
+                    workspace_uris text,
+                    parent_conversation_id text,
+                    nesting_depth integer
+                );
+                insert into conversation_summaries values ('t1', 'Title One', null, null, null);
+                insert into conversation_summaries values ('c1', null, null, 't1', null);",
+            )
+            .unwrap();
+        }
+        let _ = fs::remove_file(ro_dir.join("conversation_summaries.db-shm"));
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let loaded = load_summaries(&ro_dir);
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        match loaded {
+            Summaries::Loaded(map) => {
+                assert_eq!(map["t1"].title.as_deref(), Some("Title One"));
+                assert!(!map["t1"].is_child);
+                assert!(map["c1"].is_child);
+            }
+            other => panic!("expected Loaded, got {other:?}"),
+        }
     }
 }

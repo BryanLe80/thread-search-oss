@@ -219,16 +219,20 @@ fn join_text(blocks: &[Block]) -> Option<String> {
 }
 
 pub(crate) fn strip_reminders(text: &str) -> Cow<'_, str> {
-    if !text.contains(REMINDER_OPEN) {
+    strip_tag_blocks(text, REMINDER_OPEN, REMINDER_CLOSE)
+}
+
+pub(crate) fn strip_tag_blocks<'a>(text: &'a str, open: &str, close: &str) -> Cow<'a, str> {
+    if !text.contains(open) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find(REMINDER_OPEN) {
+    while let Some(start) = rest.find(open) {
         out.push_str(&rest[..start]);
-        match rest[start..].find(REMINDER_CLOSE) {
-            Some(end) => rest = &rest[start + end + REMINDER_CLOSE.len()..],
-            // An unclosed reminder swallows the remainder rather than leaking injected text.
+        match rest[start + open.len()..].find(close) {
+            Some(end) => rest = &rest[start + open.len() + end + close.len()..],
+            // An unclosed block swallows the remainder rather than leaking injected text.
             None => return Cow::Owned(out),
         }
     }

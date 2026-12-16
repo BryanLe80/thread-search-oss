@@ -26,7 +26,11 @@ const RESULT_KEYS: [&str; 12] = [
 
 fn command(fx: &Fx) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_threads"));
-    command.env("THREADS_ROOT", &fx.root).env("THREADS_INDEX", &fx.index).env("HOME", &fx.work);
+    command
+        .env("THREADS_ROOT", &fx.root)
+        .env_remove("THREADS_AGY_ROOT")
+        .env("THREADS_INDEX", &fx.index)
+        .env("HOME", &fx.work);
     command
 }
 

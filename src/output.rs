@@ -188,7 +188,7 @@ fn human_hit(hit: &Hit, now: i64) -> String {
 /// follows `--` and such a session id is joined to `--resume` with `=`.
 fn resume_line(agent: &str, folder: &str, session_id: &str) -> String {
     let cd = if folder.starts_with('-') { "cd -- " } else { "cd " };
-    let cli = if agent == "antigravity" || agent == "agy" { "agy" } else { "claude" };
+    let cli = if agent == crate::agy::AGENT { "agy" } else { "claude" };
     let resume = if session_id.starts_with('-') { "--resume=" } else { "--resume " };
     format!("{cd}{} && {cli} {resume}{}\n", shell_quote(folder), shell_quote(session_id))
 }
