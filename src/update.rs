@@ -7,7 +7,8 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use memchr::memchr;
-use crate::folder::{Dirs, FolderCache, FolderState};
+use crate::agy;
+use crate::folder::{Dirs, FolderCache, FolderState, slug};
 use crate::keys::{PrKey, branch_ticket_keys, pr_keys, push_new, ticket_keys};
 use crate::store::{FileState, NewMessage, Store, ThreadChange, UpdateTx, is_busy};
 use crate::time::NANOS_PER_SECOND;
@@ -35,40 +36,47 @@ impl UpdateReport {
     }
 }
 
-/// Brings the index up to date in one transaction. A file whose size and mtime are unchanged is
-/// not opened, so the no-change path costs one directory scan, one `stat` and one `files` row
-/// query per file, one query for the known paths, and the commit.
-pub fn update(
-    root: &Path,
-    index: &Path,
-    home: &Path,
-    dirs: &dyn Dirs,
-    now: i64,
-) -> Result<UpdateReport, Box<dyn Error>> {
-    open_and_run(Store::open(index), root, home, dirs, now)
+#[derive(Debug, Clone, Copy)]
+pub struct Sources<'a> {
+    pub claude: &'a Path,
+    pub agy: Option<&'a Path>,
 }
 
-/// Deletes the index and indexes everything again. The writer lock is taken before the delete and
-/// kept until the commit, so no other update can write to the file being replaced.
-pub fn rebuild(
-    root: &Path,
+/// Brings the index up to date across all configured agent transcript roots in one transaction.
+/// Unchanged transcript files are never opened; Antigravity threads still sync metadata changes
+/// from their summaries DB and annotation files.
+pub fn update(
+    sources: &Sources<'_>,
     index: &Path,
     home: &Path,
     dirs: &dyn Dirs,
     now: i64,
 ) -> Result<UpdateReport, Box<dyn Error>> {
-    open_and_run(Store::open_fresh(index), root, home, dirs, now)
+    open_and_run(Store::open(index), sources, home, dirs, now)
+}
+
+/// Deletes the index and indexes everything again across all configured agent transcript roots.
+/// The writer lock is taken before the delete and kept until the commit, so no other update can
+/// write to the file being replaced.
+pub fn rebuild(
+    sources: &Sources<'_>,
+    index: &Path,
+    home: &Path,
+    dirs: &dyn Dirs,
+    now: i64,
+) -> Result<UpdateReport, Box<dyn Error>> {
+    open_and_run(Store::open_fresh(index), sources, home, dirs, now)
 }
 
 fn open_and_run(
     opened: rusqlite::Result<Store>,
-    root: &Path,
+    sources: &Sources<'_>,
     home: &Path,
     dirs: &dyn Dirs,
     now: i64,
 ) -> Result<UpdateReport, Box<dyn Error>> {
     match opened {
-        Ok(store) => run(store, root, home, dirs, now),
+        Ok(store) => run(store, sources, home, dirs, now),
         Err(e) if is_busy(&e) => Ok(UpdateReport::busy()),
         Err(e) => Err(e.into()),
     }
@@ -76,7 +84,7 @@ fn open_and_run(
 
 fn run(
     mut store: Store,
-    root: &Path,
+    sources: &Sources<'_>,
     home: &Path,
     dirs: &dyn Dirs,
     now: i64,
@@ -84,9 +92,13 @@ fn run(
     let Some(tx) = store.begin_update()? else {
         return Ok(UpdateReport::busy());
     };
-    let scan = scan(root)?;
+    let mut scan = scan_claude(sources.claude)?;
+    if let Some(agy_root) = sources.agy {
+        scan_agy(agy_root, &mut scan);
+    }
     let mut run = Run {
         tx,
+        home,
         folders: FolderCache::new(home, dirs),
         reader: LineReader::new(CHUNK_BYTES),
         report: UpdateReport { scanned: scan.found.len() as u32, ..Default::default() },
@@ -104,32 +116,49 @@ fn run(
     Ok(run.report)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentKind {
+    Claude,
+    Antigravity,
+}
+
+impl AgentKind {
+    fn name(self) -> &'static str {
+        match self {
+            AgentKind::Claude => "claude",
+            AgentKind::Antigravity => agy::AGENT,
+        }
+    }
+}
+
 struct Transcript {
+    agent: AgentKind,
     path: String,
     project_folder: String,
     session_id: String,
     size: u64,
     mtime_ns: i64,
+    title: Option<String>,
+    workspace: Option<String>,
 }
 
 #[derive(Default)]
 struct Scan {
     files: Vec<Transcript>,
     found: HashSet<String>,
-    // A folder that cannot be listed hides its files, which must not count as deleted.
-    unlisted: HashSet<PathBuf>,
-    // The root listing broke off, so any project folder may be missing from it.
-    root_unlisted: bool,
+    // A folder or root that cannot be listed hides its files, which must not count as deleted.
+    unlisted_prefixes: Vec<PathBuf>,
 }
 
 impl Scan {
     fn in_unlisted_folder(&self, path: &str) -> bool {
-        self.root_unlisted || Path::new(path).parent().is_some_and(|dir| self.unlisted.contains(dir))
+        let p = Path::new(path);
+        self.unlisted_prefixes.iter().any(|dir| p.starts_with(dir))
     }
 }
 
 /// Lists `<root>/*/*.jsonl` only; subagent transcripts sit one level deeper and are never read.
-fn scan(root: &Path) -> io::Result<Scan> {
+fn scan_claude(root: &Path) -> io::Result<Scan> {
     let mut scan = Scan::default();
     let projects = match fs::read_dir(root) {
         Ok(projects) => projects,
@@ -139,7 +168,7 @@ fn scan(root: &Path) -> io::Result<Scan> {
     };
     for project in projects {
         let Ok(project) = project else {
-            scan.root_unlisted = true;
+            scan.unlisted_prefixes.push(root.to_path_buf());
             break;
         };
         let Ok(project_folder) = project.file_name().into_string() else {
@@ -150,17 +179,17 @@ fn scan(root: &Path) -> io::Result<Scan> {
             Ok(t) if t.is_dir() => {}
             Ok(_) => continue,
             Err(_) => {
-                scan.unlisted.insert(dir);
+                scan.unlisted_prefixes.push(dir);
                 continue;
             }
         }
         let Ok(entries) = fs::read_dir(&dir) else {
-            scan.unlisted.insert(dir);
+            scan.unlisted_prefixes.push(dir);
             continue;
         };
         for entry in entries {
             let Ok(entry) = entry else {
-                scan.unlisted.insert(dir.clone());
+                scan.unlisted_prefixes.push(dir.clone());
                 break;
             };
             let Ok(name) = entry.file_name().into_string() else {
@@ -186,16 +215,93 @@ fn scan(root: &Path) -> io::Result<Scan> {
             // A file that cannot be stat'ed stays in `found`, so its indexed thread is kept.
             if let Ok(meta) = entry.metadata() {
                 scan.files.push(Transcript {
+                    agent: AgentKind::Claude,
                     path,
                     project_folder: project_folder.clone(),
                     session_id: session_id.to_string(),
                     size: meta.size(),
                     mtime_ns: meta.mtime() * NANOS_PER_SECOND + meta.mtime_nsec(),
+                    title: None,
+                    workspace: None,
                 });
             }
         }
     }
     Ok(scan)
+}
+
+/// Lists `<agy_root>/brain/<session_id>/.system_generated/logs/transcript.jsonl` for top-level
+/// Antigravity CLI conversations, skipping subagent children named in `conversation_summaries.db`.
+fn scan_agy(agy_root: &Path, scan: &mut Scan) {
+    let brain = agy_root.join("brain");
+    let entries = match fs::read_dir(&brain) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(_) => {
+            scan.unlisted_prefixes.push(brain);
+            return;
+        }
+    };
+    let summaries = match agy::load_summaries(agy_root) {
+        agy::Summaries::Loaded(map) => map,
+        agy::Summaries::Missing => std::collections::HashMap::new(),
+        agy::Summaries::Unreadable => {
+            scan.unlisted_prefixes.push(brain);
+            return;
+        }
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            scan.unlisted_prefixes.push(brain);
+            break;
+        };
+        let Ok(session_id) = entry.file_name().into_string() else {
+            continue;
+        };
+        if session_id.is_empty() || session_id.starts_with('.') {
+            continue;
+        }
+        let dir = entry.path();
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => {}
+            Ok(_) => continue,
+            Err(_) => {
+                scan.unlisted_prefixes.push(dir);
+                continue;
+            }
+        }
+        let summary = summaries.get(&session_id);
+        if summary.is_some_and(|m| m.is_child) {
+            continue;
+        }
+        let transcript = dir.join(".system_generated/logs/transcript.jsonl");
+        let Some(path) = transcript.to_str().map(String::from) else {
+            continue;
+        };
+        let meta = match fs::metadata(&transcript) {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                scan.found.insert(path);
+                continue;
+            }
+        };
+        scan.found.insert(path.clone());
+        let title = agy::annotation_title(agy_root, &session_id)
+            .or_else(|| summary.and_then(|m| m.title.clone()));
+        let workspace = summary.and_then(|m| m.workspace.clone());
+        scan.files.push(Transcript {
+            agent: AgentKind::Antigravity,
+            path,
+            project_folder: String::new(),
+            session_id,
+            size: meta.size(),
+            mtime_ns: meta.mtime() * NANOS_PER_SECOND + meta.mtime_nsec(),
+            title,
+            workspace,
+        });
+    }
 }
 
 enum Outcome {
@@ -205,6 +311,7 @@ enum Outcome {
 
 struct Run<'a, 't> {
     tx: UpdateTx<'t>,
+    home: &'a Path,
     folders: FolderCache<'a>,
     reader: LineReader,
     report: UpdateReport,
@@ -223,6 +330,9 @@ impl Run<'_, '_> {
                 return Ok(());
             }
             Some((st, false)) if same(st) => {
+                if t.agent == AgentKind::Antigravity {
+                    self.sync_agy_meta(t)?;
+                }
                 self.report.unchanged += 1;
                 return Ok(());
             }
@@ -239,12 +349,24 @@ impl Run<'_, '_> {
                 self.report.scripted += 1;
             }
             Outcome::Thread { mut change, state, append } => {
-                let cwd = match &change.last_cwd {
-                    Some(cwd) => Some(cwd.clone()),
-                    None if append => self.tx.last_cwd(&t.path)?,
-                    None => None,
+                let cwd = match t.agent {
+                    AgentKind::Claude => match &change.last_cwd {
+                        Some(cwd) => Some(cwd.clone()),
+                        None if append => self.tx.last_cwd(&t.path)?,
+                        None => None,
+                    },
+                    AgentKind::Antigravity => {
+                        let cwd = self.agy_cwd(t, append)?;
+                        change.project_folder = slug(&cwd);
+                        change.last_cwd = Some(cwd.clone());
+                        if let Some(title) = &t.title {
+                            add_text_keys(title, &mut change.tickets, &mut change.prs);
+                            change.title_ai = Some(title.clone());
+                        }
+                        Some(cwd)
+                    }
                 };
-                let folder = self.folders.resolve(&t.project_folder, cwd.as_deref());
+                let folder = self.folders.resolve(&change.project_folder, cwd.as_deref());
                 change.folder = folder.path.to_string_lossy().into_owned();
                 change.folder_gone = folder.state == FolderState::Gone;
                 self.tx.apply(&t.path, &state, &change)?;
@@ -256,6 +378,39 @@ impl Run<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Antigravity workspace priority: current summary workspace -> stored cwd (protects against a
+    /// cleared or missing summary entry) -> home (`~`).
+    fn agy_cwd(&self, t: &Transcript, keep_stored: bool) -> rusqlite::Result<String> {
+        if let Some(ws) = &t.workspace {
+            return Ok(ws.clone());
+        }
+        if keep_stored && let Some(stored) = self.tx.last_cwd(&t.path)? {
+            return Ok(stored);
+        }
+        Ok(self.home.to_string_lossy().into_owned())
+    }
+
+    fn sync_agy_meta(&mut self, t: &Transcript) -> rusqlite::Result<()> {
+        let cwd = self.agy_cwd(t, true)?;
+        let project_folder = slug(&cwd);
+        let folder = self.folders.resolve(&project_folder, Some(&cwd));
+        let folder_str = folder.path.to_string_lossy().into_owned();
+        self.tx.sync_external_meta(
+            &t.path,
+            t.title.as_deref(),
+            &folder_str,
+            folder.state == FolderState::Gone,
+            &cwd,
+            &project_folder,
+            |title| {
+                let mut tickets = Vec::new();
+                let mut prs = Vec::new();
+                add_text_keys(title, &mut tickets, &mut prs);
+                (tickets, prs)
+            },
+        )
     }
 
     fn read(&mut self, t: &Transcript, known: Option<&FileState>) -> io::Result<Outcome> {
@@ -289,6 +444,7 @@ fn scripted_state(t: &Transcript) -> FileState {
 }
 
 struct Fold {
+    agent: AgentKind,
     change: ThreadChange,
     entry_seen: bool,
     scripted: bool,
@@ -297,15 +453,20 @@ struct Fold {
 impl Fold {
     fn new(t: &Transcript, entry_seen: bool) -> Fold {
         let change = ThreadChange {
+            agent: t.agent.name().to_string(),
             session_id: t.session_id.clone(),
             project_folder: t.project_folder.clone(),
             ..Default::default()
         };
-        Fold { change, entry_seen, scripted: false }
+        Fold { agent: t.agent, change, entry_seen, scripted: false }
     }
 
     fn line(&mut self, line: &[u8]) -> ControlFlow<()> {
-        let Some(parsed) = parse_line(line) else {
+        let parsed = match self.agent {
+            AgentKind::Claude => parse_line(line),
+            AgentKind::Antigravity => agy::parse_line(line),
+        };
+        let Some(parsed) = parsed else {
             return ControlFlow::Continue(());
         };
         if self.is_scripted(&parsed) {
@@ -347,10 +508,7 @@ impl Fold {
     }
 
     fn add_keys(&mut self, text: &str) {
-        self.add_tickets(ticket_keys(text));
-        for key in pr_keys(text) {
-            push_new(&mut self.change.prs, key);
-        }
+        add_text_keys(text, &mut self.change.tickets, &mut self.change.prs);
     }
 
     /// The file's first entrypoint decides, on a full read and on an append alike, so `update`
@@ -371,6 +529,15 @@ impl Fold {
         for key in keys {
             push_new(&mut self.change.tickets, key);
         }
+    }
+}
+
+fn add_text_keys(text: &str, tickets: &mut Vec<String>, prs: &mut Vec<PrKey>) {
+    for key in ticket_keys(text) {
+        push_new(tickets, key);
+    }
+    for key in pr_keys(text) {
+        push_new(prs, key);
     }
 }
 

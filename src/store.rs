@@ -75,6 +75,7 @@ pub struct NewMessage {
 #[derive(Debug, Clone, Default)]
 pub struct ThreadChange {
     pub reset: bool,
+    pub agent: String,
     pub session_id: String,
     pub project_folder: String,
     pub desk_job: Option<bool>,
@@ -432,13 +433,14 @@ impl UpdateTx<'_> {
             self.delete_thread(path)?;
         }
         let tx = &self.tx;
+        let agent = if change.agent.is_empty() { "claude" } else { change.agent.as_str() };
         let id = match thread_id(tx, path)? {
             Some(id) => id,
             None => {
                 tx.execute(
                     "insert into threads(path, agent, session_id, project_folder, desk_job, folder, folder_gone)
-                     values(?1, 'claude', ?2, ?3, 0, ?4, ?5)",
-                    params![path, change.session_id, change.project_folder, change.folder, change.folder_gone],
+                     values(?1, ?2, ?3, ?4, 0, ?5, ?6)",
+                    params![path, agent, change.session_id, change.project_folder, change.folder, change.folder_gone],
                 )?;
                 tx.last_insert_rowid()
             }
@@ -469,9 +471,55 @@ impl UpdateTx<'_> {
 
         insert_messages(tx, id, change)?;
         apply_titles(tx, id, change)?;
-        insert_keys(tx, id, change)?;
+        insert_keys(tx, id, &change.tickets, &change.prs)?;
         write_title_row(tx, id)?;
         write_file_row(tx, path, state, false)
+    }
+
+    /// Updates title, folder, and title-derived keys when external metadata (such as Antigravity's
+    /// summaries database or annotations) changed without the transcript file itself growing.
+    pub fn sync_external_meta(
+        &mut self,
+        path: &str,
+        title: Option<&str>,
+        folder: &str,
+        folder_gone: bool,
+        last_cwd: &str,
+        project_folder: &str,
+        extract_keys: impl FnOnce(&str) -> (Vec<String>, Vec<PrKey>),
+    ) -> rusqlite::Result<()> {
+        let tx = &self.tx;
+        let row: Option<(i64, String, bool, String, bool, Option<String>, String)> = tx
+            .query_row(
+                "select id, title, title_custom, folder, folder_gone, last_cwd, project_folder
+                 from threads where path = ?1",
+                [path],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .optional()?;
+        let Some((id, stored_title, title_custom, stored_folder, stored_gone, stored_cwd, stored_project)) = row else {
+            return Ok(());
+        };
+        let new_title = title.filter(|&t| !title_custom && t != stored_title);
+        let folder_changed = folder != stored_folder
+            || folder_gone != stored_gone
+            || stored_cwd.as_deref() != Some(last_cwd)
+            || stored_project != project_folder;
+        if new_title.is_none() && !folder_changed {
+            return Ok(());
+        }
+        if let Some(t) = new_title {
+            tx.execute("update threads set title = ?2 where id = ?1", params![id, t])?;
+            let (tickets, prs) = extract_keys(t);
+            insert_keys(tx, id, &tickets, &prs)?;
+        }
+        if folder_changed {
+            tx.execute(
+                "update threads set folder = ?2, folder_gone = ?3, project_folder = ?4, last_cwd = ?5 where id = ?1",
+                params![id, folder, folder_gone, project_folder, last_cwd],
+            )?;
+        }
+        write_title_row(tx, id)
     }
 
     pub fn mark_scripted(&mut self, path: &str, state: &FileState) -> rusqlite::Result<()> {
@@ -574,13 +622,16 @@ fn apply_titles(tx: &Transaction<'_>, id: i64, change: &ThreadChange) -> rusqlit
     Ok(())
 }
 
-fn insert_keys(tx: &Transaction<'_>, id: i64, change: &ThreadChange) -> rusqlite::Result<()> {
+fn insert_keys(tx: &Transaction<'_>, id: i64, tickets: &[String], prs: &[PrKey]) -> rusqlite::Result<()> {
+    if tickets.is_empty() && prs.is_empty() {
+        return Ok(());
+    }
     let mut insert =
         tx.prepare("insert or ignore into keys(thread_id, kind, value, repo) values(?1, ?2, ?3, ?4)")?;
-    for ticket in &change.tickets {
+    for ticket in tickets {
         insert.execute(params![id, KEY_TICKET, ticket, ""])?;
     }
-    for pr in &change.prs {
+    for pr in prs {
         let repo = pr.repo.as_deref().map(str::to_lowercase).unwrap_or_default();
         insert.execute(params![id, KEY_PR, pr.number.to_string(), repo])?;
     }

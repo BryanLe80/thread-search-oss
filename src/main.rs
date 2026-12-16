@@ -9,13 +9,14 @@ use thread_search::folder::{Dirs, RealDirs};
 use thread_search::output::{State, display_safe, human_search, json_text, stats_text, update_line};
 use thread_search::search::{SearchResult, parse_query, search};
 use thread_search::store::Store;
-use thread_search::update::{UpdateReport, rebuild, update};
+use thread_search::update::{Sources, UpdateReport, rebuild, update};
 
 const USAGE: &str = "usage: threads update | rebuild | stats | search [--json] [--limit N] [--] <words...>";
 const DEFAULT_LIMIT: usize = 20;
 
 struct Paths {
     root: PathBuf,
+    agy_root: Option<PathBuf>,
     index: PathBuf,
     home: PathBuf,
 }
@@ -101,16 +102,21 @@ fn parse_search(args: &[String]) -> Result<SearchArgs, String> {
 fn paths() -> Result<Paths, Box<dyn Error>> {
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
     let root = env::var_os("THREADS_ROOT").map_or_else(|| home.join(".claude/projects"), PathBuf::from);
+    let agy_root = match env::var_os("THREADS_AGY_ROOT") {
+        Some(v) if v.is_empty() => None,
+        Some(v) => Some(PathBuf::from(v)),
+        None => Some(home.join(".gemini/antigravity-cli")),
+    };
     let index = env::var_os("THREADS_INDEX")
         .map_or_else(|| home.join("Library/Application Support/thread-search/index.db"), PathBuf::from);
-    Ok(Paths { root, index, home })
+    Ok(Paths { root, agy_root, index, home })
 }
 
 fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-type Writer = fn(&Path, &Path, &Path, &dyn Dirs, i64) -> Result<UpdateReport, Box<dyn Error>>;
+type Writer = fn(&Sources<'_>, &Path, &Path, &dyn Dirs, i64) -> Result<UpdateReport, Box<dyn Error>>;
 
 fn run(command: Command) -> Result<(), Box<dyn Error>> {
     let paths = paths()?;
@@ -123,7 +129,8 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
 }
 
 fn run_writer(paths: &Paths, write: Writer) -> Result<(), Box<dyn Error>> {
-    let report = write(&paths.root, &paths.index, &paths.home, &RealDirs, now())?;
+    let sources = Sources { claude: &paths.root, agy: paths.agy_root.as_deref() };
+    let report = write(&sources, &paths.index, &paths.home, &RealDirs, now())?;
     println!("{}", update_line(&report));
     Ok(())
 }

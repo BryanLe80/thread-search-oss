@@ -34,6 +34,7 @@
 - `matched_all` counts threads that match every word; `matched_some` counts threads that
   match some of them. A word can match in a message, the title, the keys, the folder name,
   or the branch. `results` lists the `matched_all` threads first, best rank first.
+- `agent` is `claude` or `antigravity`.
 - `last_active` is Unix seconds: the time of the last message, or the modification time of the
   transcript file when no message has a readable time. `folder_state` is `ok` or `gone` (the folder no longer exists).
 - `branch` is `null` when unknown.

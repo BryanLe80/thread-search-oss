@@ -1,15 +1,16 @@
 # thread-search
 
-**Find any past Claude Code conversation in milliseconds.**
+**Find any past Claude Code or Antigravity CLI conversation in milliseconds.**
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](https://www.rust-lang.org)
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](#install)
 [![No network](https://img.shields.io/badge/network-none-success.svg)](#privacy)
 
-`threads` keeps a local SQLite full-text index of your Claude Code threads. It searches every
-message fast enough to run on each key press, ranks the threads, and prints the command that
-resumes each one.
+`threads` keeps a local SQLite full-text index of your Claude Code and Antigravity CLI threads.
+It reads the transcripts under `~/.claude/projects` and `~/.gemini/antigravity-cli` and never
+changes them. It searches every message fast enough to run on each key press, ranks the threads,
+and prints the command that resumes each one.
 
 ![threads demo: update the index, search by words, search by ticket key](docs/images/demo.gif)
 
@@ -22,7 +23,7 @@ resumes each one.
 - **Search as you type.** The last word matches as a prefix from one letter, so `deplo` finds `deployment`.
 - **Ranked.** Threads that match every word come first. Title hits and exact words rank higher.
 - **Ticket keys.** Takes keys such as `ABC-123` from your prompts, thread titles, and branch names like `fix/abc-123-login`.
-- **One-step resume.** Each result prints `cd <folder> && claude --resume <id>`. A moved project folder is found again ([one exception](docs/measurements.md#slug-rule-on-a-long-path)).
+- **One-step resume.** Each result prints `cd <folder> && claude --resume <id>` (`agy --resume <id>` for an Antigravity CLI thread). A moved project folder is found again ([one exception](docs/measurements.md#slug-rule-on-a-long-path)).
 - **Scriptable.** `--json` prints a stable [JSON contract](docs/json.md) for editors, launchers, and TUIs.
 - **Incremental.** `threads update` reads only the new lines of each transcript. A no-change update takes about 26 ms.
 - **Private.** No network code. Transcripts are opened read-only. The index is readable by your user only.
@@ -127,7 +128,8 @@ search over Claude Code threads, ticket lookups, and a JSON feed for your own to
 
 | Item | Default | Override |
 | --- | --- | --- |
-| Transcripts (read only) | `~/.claude/projects` | `THREADS_ROOT` |
+| Claude transcripts (read only) | `~/.claude/projects` | `THREADS_ROOT` |
+| Antigravity CLI data (read only) | `~/.gemini/antigravity-cli` | `THREADS_AGY_ROOT` (empty disables) |
 | Index | `~/Library/Application Support/thread-search/index.db` | `THREADS_INDEX` |
 
 The tool writes the index and its `-wal`, `-shm`, and `.lock` companions, nothing else. It

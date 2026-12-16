@@ -180,16 +180,17 @@ fn human_hit(hit: &Hit, now: i64) -> String {
         .map(|s| if s.hit { format!("[{}]", display_safe(&s.text)) } else { display_safe(&s.text) })
         .collect();
     out.push_str(&format!("{}: {}\n", display_safe(&hit.match_role), snippet));
-    out.push_str(&resume_line(&hit.folder, &hit.session_id));
+    out.push_str(&resume_line(&hit.agent, &hit.folder, &hit.session_id));
     out
 }
 
 /// Quotes do not stop a word that starts with `-` from reading as an option, so such a folder
 /// follows `--` and such a session id is joined to `--resume` with `=`.
-fn resume_line(folder: &str, session_id: &str) -> String {
+fn resume_line(agent: &str, folder: &str, session_id: &str) -> String {
     let cd = if folder.starts_with('-') { "cd -- " } else { "cd " };
+    let cli = if agent == crate::agy::AGENT { "agy" } else { "claude" };
     let resume = if session_id.starts_with('-') { "--resume=" } else { "--resume " };
-    format!("{cd}{} && claude {resume}{}\n", shell_quote(folder), shell_quote(session_id))
+    format!("{cd}{} && {cli} {resume}{}\n", shell_quote(folder), shell_quote(session_id))
 }
 
 fn age(seconds: i64) -> String {
@@ -315,6 +316,14 @@ mod tests {
     fn resume_line_keeps_a_leading_dash_a_value() {
         let text = human_hit(&hit("-rf", "-w", 1), 60);
         assert!(text.ends_with("cd -- '-w' && claude --resume='-rf'\n"), "{text}");
+    }
+
+    #[test]
+    fn resume_line_uses_agy_for_antigravity_threads() {
+        let mut h = hit("7c997f08-ecd2-43bb-be6b-f10b8828b5be", "/a/widgets", 1);
+        h.agent = "antigravity".into();
+        let text = human_hit(&h, 60);
+        assert!(text.ends_with("cd /a/widgets && agy --resume 7c997f08-ecd2-43bb-be6b-f10b8828b5be\n"), "{text}");
     }
 
     const HOSTILE: &str = "a\x1b[31m\x07\x7f\u{9b}\u{61c}\u{200e}\u{202e}\u{2066}\u{2028}b";

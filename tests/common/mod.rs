@@ -11,7 +11,7 @@ use tempfile::TempDir;
 use thread_search::folder::{RealDirs, slug};
 use thread_search::search::{SearchResult, Term, parse_query, search};
 use thread_search::store::Store;
-use thread_search::update::{UpdateReport, rebuild, update};
+use thread_search::update::{Sources, UpdateReport, rebuild, update};
 
 /// 2026-11-10T12:00:00Z, the default record time.
 pub const NOW: i64 = 1_794_312_000;
@@ -67,11 +67,11 @@ impl Fx {
     }
 
     pub fn update_root(&self, root: &Path) -> UpdateReport {
-        update(root, &self.index, &self.work, &RealDirs, NOW).unwrap()
+        update(&Sources { claude: root, agy: None }, &self.index, &self.work, &RealDirs, NOW).unwrap()
     }
 
     pub fn rebuild(&self) -> UpdateReport {
-        rebuild(&self.root, &self.index, &self.work, &RealDirs, NOW).unwrap()
+        rebuild(&Sources { claude: &self.root, agy: None }, &self.index, &self.work, &RealDirs, NOW).unwrap()
     }
 
     pub fn search(&self, words: &[&str]) -> SearchResult {
